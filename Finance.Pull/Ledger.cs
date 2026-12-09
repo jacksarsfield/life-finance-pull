@@ -41,6 +41,20 @@ public sealed class Ledger : IDisposable
         {
             try { Exec($"ALTER TABLE tx ADD COLUMN {col} TEXT"); } catch (SqliteException) { /* already there */ }
         }
+        foreach (var (code, label) in cat.MonzoNames)
+        {
+            using var m = _db.CreateCommand();
+            m.CommandText = "UPDATE tx SET category=$n WHERE category=$c";
+            m.Parameters.AddWithValue("$n", label); m.Parameters.AddWithValue("$c", code);
+            m.ExecuteNonQuery();
+        }
+        if (cat.OwnNames.Count > 0)
+        {
+            using var p = _db.CreateCommand();
+            var names = cat.OwnNames.Select((n, i) => { p.Parameters.AddWithValue($"$o{i}", n); return $"$o{i}"; }).ToList();
+            p.CommandText = $"UPDATE tx SET type='Monzo payment' WHERE type='Monzo-to-Monzo' AND name NOT IN ({string.Join(",", names)})";
+            p.ExecuteNonQuery();
+        }
         var rows = new List<(string id, string name, string type, string account, string desc)>();
         using (var c = _db.CreateCommand())
         {
@@ -114,6 +128,14 @@ public sealed class Ledger : IDisposable
             c.Parameters.AddWithValue("$desc", r.Description); c.Parameters.AddWithValue("$settled", r.Settled ? 1 : 0);
             c.Parameters.AddWithValue("$source", r.Source); c.Parameters.AddWithValue("$now", DateTimeOffset.Now.ToString("o"));
             var changed = c.ExecuteNonQuery();
+            // A settled row is otherwise frozen, but you can re-file a payment in Monzo at any time.
+            if (had && changed == 0 && r.Category.Length > 0)
+            {
+                using var recat = _db.CreateCommand();
+                recat.CommandText = "UPDATE tx SET category=$category WHERE id=$id AND COALESCE(category,'')<>$category";
+                recat.Parameters.AddWithValue("$category", r.Category); recat.Parameters.AddWithValue("$id", r.Id);
+                changed = recat.ExecuteNonQuery();
+            }
             if (!had) ins++; else if (changed > 0) upd++;
         }
         tr.Commit();
@@ -241,6 +263,33 @@ public sealed class Ledger : IDisposable
             c.Parameters.AddWithValue("$f", from);
             using var r = c.ExecuteReader();
             while (r.Read()) sb.Append($"| {r.GetString(0)} | {r.GetInt64(1)} | {Gbp(r.GetInt64(2))} |\n");
+        }
+
+        // Pay months run 25th to 24th (John's hard rule): shifting a date back 24 days maps the 25th to the 1st, so the shifted year-month is the period.
+        sb.Append("\n## Pay months (25th to 24th)\n");
+        sb.Append("Same payments as above, by pay month, newest first. The first row is the current pay month, part-way through.\n\n");
+        sb.Append("| Pay month | Joint | Personal | Total |\n|---|---|---|---|\n");
+        using (var c = _db.CreateCommand())
+        {
+            c.CommandText = "SELECT strftime('%Y-%m', date, '-24 days') AS pm, " +
+                            "SUM(CASE WHEN account='joint' THEN -amount_minor ELSE 0 END), SUM(CASE WHEN account='personal' THEN -amount_minor ELSE 0 END), SUM(-amount_minor) " +
+                            $"FROM tx WHERE amount_minor<0 AND {NotSpend} GROUP BY pm ORDER BY pm DESC LIMIT 4";
+            using var r = c.ExecuteReader();
+            while (r.Read())
+            {
+                var s = DateOnly.ParseExact(r.GetString(0) + "-25", "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                sb.Append($"| {s:dd/MM/yyyy} to {s.AddMonths(1).AddDays(-1):dd/MM/yyyy} | {Gbp(r.GetInt64(1))} | {Gbp(r.GetInt64(2))} | {Gbp(r.GetInt64(3))} |\n");
+            }
+        }
+        var payStart = today.Day >= 25 ? new DateOnly(today.Year, today.Month, 25) : new DateOnly(today.Year, today.Month, 25).AddMonths(-1);
+        sb.Append($"\nTop categories this pay month (since {payStart:dd/MM/yyyy}, Claude's categories):\n");
+        using (var c = _db.CreateCommand())
+        {
+            c.CommandText = "SELECT COALESCE(NULLIF(my_cat,''),'Other'), COUNT(*), SUM(-amount_minor) FROM tx " +
+                            $"WHERE date>=$f AND amount_minor<0 AND {NotSpend} GROUP BY 1 ORDER BY 3 DESC LIMIT 8";
+            c.Parameters.AddWithValue("$f", payStart.ToString("yyyy-MM-dd"));
+            using var r = c.ExecuteReader();
+            while (r.Read()) sb.Append($"- {r.GetString(0)}: {Gbp(r.GetInt64(2))} ({r.GetInt64(1)})\n");
         }
 
         sb.Append("\n## Payments of £500 or more (last 7 days)\n");
