@@ -13,11 +13,21 @@ public sealed class Categoriser
     private readonly List<CatRule> _rules = [];
     private readonly Dictionary<string, CatOverride> _overrides = new();
 
+    /// <summary>Names for Monzo custom categories, which the API returns only as codes.</summary>
+    public Dictionary<string, string> MonzoNames { get; } = new();
+
+    /// <summary>Names of the household's own accounts. A Monzo-to-Monzo payment to anyone else is spending, not a transfer.</summary>
+    public List<string> OwnNames { get; } = [];
+
     public static Categoriser Load(string path)
     {
         var c = new Categoriser();
         if (!File.Exists(path)) return c;
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        if (doc.RootElement.TryGetProperty("monzo_names", out var names))
+            foreach (var p in names.EnumerateObject()) c.MonzoNames[p.Name] = p.Value.GetString()!;
+        if (doc.RootElement.TryGetProperty("own_names", out var own))
+            foreach (var o in own.EnumerateArray()) c.OwnNames.Add(o.GetString()!);
         if (doc.RootElement.TryGetProperty("overrides", out var ov))
             foreach (var o in ov.EnumerateArray())
                 c._overrides[o.GetProperty("tx_id").GetString()!] =
